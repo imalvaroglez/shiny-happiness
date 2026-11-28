@@ -28,6 +28,26 @@ Contrato de cada repair (el dinero SIEMPRE como string; Decimal internamente):
      "op": "create_anchor", "accountId": "<uuid>", "amount": "500",
      "note": "…", "date": "2026-11-28T00:00:00Z"}
 
+…o la creación de una transacción con evidencia (fila de estado de cuenta que
+la app nunca capturó; la fecha es la IMPRESA en el PDF, no la de captura):
+    {"id": "R-003", "classification": "...", "evidence": [...],
+     "op": "create_tx",
+     "tx": {"accountId": "<uuid>", "postedAt": "2026-11-27T00:00:00Z",
+            "amount": "-2656.50", "descriptionRaw": "AJUSTE DE DEBITO CUOTA ANUAL",
+            "categoryId": "<uuid?>", "flowKindRaw": "charge",
+            "movementKindRaw": "expense", "treatmentKindRaw": "regular",
+            "merchantNormalized": "…?", "householdScopeRaw": "excluded?",
+            "note": "…?"}}
+    amount se toma TAL CUAL (con signo); postedAt ISO con zona; los tres *Raw
+    son OBLIGATORIOS (la app re-deriva los nil al restaurar y perdería la
+    intención); categoryId opcional pero debe existir y no estar soft-deleted.
+    Convenciones verificadas contra filas reales: crédito de reembolso →
+    flowKindRaw="cardCredit" + movementKindRaw="adjustment"; cargo → "charge" +
+    "expense"; defaults settlementPaidByRaw=householdScopeRaw="excluded",
+    source="manual", fxRateToBase=1, isTransfer/isDuplicate=False.
+    UUID determinista uuid5(…:{repair_id}:tx) → re-aplicar es no-op; si el id
+    ya existe con OTRO monto → abort (diverged, fail-closed).
+
 Operaciones permitidas (whitelist por modelo):
   Transaction:
     - amount    : SOLO si la tx tiene statementId None en el bundle (las ligadas a
@@ -77,12 +97,19 @@ import json
 import shutil
 import uuid as uuid_lib
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from load import SUPPORTED_SCHEMA, load_dataset
-from writeback import WritebackError, _iso, _recompute_manifest_entries
+from writeback import (
+    VALID_FLOW,
+    VALID_MOVEMENT,
+    VALID_TREATMENT,
+    WritebackError,
+    _iso,
+    _recompute_manifest_entries,
+)
 
 REPAIR_SCHEMA = SUPPORTED_SCHEMA
 
@@ -98,6 +125,8 @@ TIMESTAMP_FIELDS = {"postedAt", "date", "deletedAt"}
 _CHANGE_KEYS = {"model", "id", "field", "before", "after"}
 _BASE_REPAIR_KEYS = {"id", "classification", "evidence"}
 _ANCHOR_EXTRA_KEYS = {"op", "accountId", "amount", "note", "date"}
+_TX_EXTRA_KEYS = {"op", "tx"}
+_VALID_HOUSEHOLD_SCOPE = {"individual", "shared", "excluded"}
 
 
 # ---------------------------------------------------------------- dinero / fechas
@@ -370,11 +399,114 @@ def _validate_anchor(repair_spec: dict[str, Any], ds: dict[str, Any], lineage_ro
     }
 
 
+def _tx_uuid(lineage_root: str, repair_id: str) -> str:
+    key = f"finanzas-repair:{lineage_root}:{repair_id}:tx"
+    return str(uuid_lib.uuid5(uuid_lib.NAMESPACE_URL, key)).upper()
+
+
+_TX_SPEC_REQUIRED = {"accountId", "postedAt", "amount", "descriptionRaw",
+                     "flowKindRaw", "movementKindRaw", "treatmentKindRaw"}
+_TX_SPEC_OPTIONAL = {"merchantNormalized", "categoryId", "householdScopeRaw", "note"}
+
+
+def _validate_tx(repair_spec: dict[str, Any], ds: dict[str, Any], lineage_root: str,
+                 now: datetime) -> dict[str, Any]:
+    unknown = set(repair_spec) - (_BASE_REPAIR_KEYS | _TX_EXTRA_KEYS)
+    if unknown:
+        raise WritebackError(f"Claves no permitidas en create_tx: {sorted(unknown)}. "
+                             f"Permitidas: {sorted(_BASE_REPAIR_KEYS | _TX_EXTRA_KEYS)}")
+    spec = repair_spec.get("tx")
+    if not isinstance(spec, dict):
+        raise WritebackError(f"create_tx '{repair_spec['id']}': falta 'tx' (dict con la fila a crear).")
+    unknown = set(spec) - (_TX_SPEC_REQUIRED | _TX_SPEC_OPTIONAL)
+    if unknown:
+        raise WritebackError(f"create_tx '{repair_spec['id']}': claves no permitidas en tx: "
+                             f"{sorted(unknown)}. Permitidas: "
+                             f"{sorted(_TX_SPEC_REQUIRED | _TX_SPEC_OPTIONAL)}.")
+    missing = _TX_SPEC_REQUIRED - set(spec)
+    if missing:
+        raise WritebackError(f"create_tx '{repair_spec['id']}': faltan claves obligatorias: "
+                             f"{sorted(missing)} (los *Raw van explícitos porque la app "
+                             f"re-deriva los nil al restaurar).")
+
+    account_id = spec["accountId"]
+    account = ds["accounts"].get(account_id)
+    if account is None:
+        raise WritebackError(f"create_tx: accountId no existe en Account.json: {account_id!r}")
+    if account.get("closedAt") or account.get("archivedAt"):
+        raise WritebackError(f"create_tx: la cuenta {account_id} está cerrada/archivada.")
+
+    posted = _parse_ts(spec["postedAt"], "create_tx postedAt", require_zone=True)
+    target = _as_decimal(spec["amount"], "create_tx amount").quantize(CENTS, ROUND_HALF_UP)
+
+    if spec["flowKindRaw"] not in VALID_FLOW:
+        raise WritebackError(f"create_tx flowKindRaw inválido: {spec['flowKindRaw']!r}. "
+                             f"Válidos: {sorted(VALID_FLOW)}.")
+    if spec["movementKindRaw"] not in VALID_MOVEMENT:
+        raise WritebackError(f"create_tx movementKindRaw inválido: {spec['movementKindRaw']!r}. "
+                             f"Válidos: {sorted(VALID_MOVEMENT)}.")
+    if spec["treatmentKindRaw"] not in VALID_TREATMENT:
+        raise WritebackError(f"create_tx treatmentKindRaw inválido: {spec['treatmentKindRaw']!r}. "
+                             f"Válidos: {sorted(VALID_TREATMENT)}.")
+    category_id = spec.get("categoryId")
+    if category_id is not None:
+        cat = ds["categories"].get(category_id)
+        if cat is None:
+            raise WritebackError(f"create_tx categoryId no existe en Category.json: {category_id!r}")
+        if cat.get("deletedAt"):
+            raise WritebackError(f"create_tx categoryId está soft-deleted: {category_id!r}")
+    household = spec.get("householdScopeRaw", "excluded")
+    if household not in _VALID_HOUSEHOLD_SCOPE:
+        raise WritebackError(f"create_tx householdScopeRaw inválido: {household!r}. "
+                             f"Válidos: {sorted(_VALID_HOUSEHOLD_SCOPE)}.")
+    for field in ("descriptionRaw", "merchantNormalized", "note"):
+        v = spec.get(field)
+        if v is not None and not isinstance(v, str):
+            raise WritebackError(f"create_tx {field}: se espera string o None: {v!r}")
+
+    tx_id = _tx_uuid(lineage_root, repair_spec["id"])
+    existing = next((t for t in ds["models"]["Transaction"] if t.get("id") == tx_id), None)
+    if existing is not None:
+        current = _as_decimal(existing.get("amount"), f"Transaction[{tx_id}].amount existente")
+        if current == target:
+            return {"status": "applied", "tx_id": tx_id}
+        raise WritebackError(
+            f"create_tx '{repair_spec['id']}': el uuid determinista {tx_id} ya existe con "
+            f"amount {current} ≠ {target} — divergió, revisar a mano (fail-closed)."
+        )
+
+    description = spec["descriptionRaw"]
+    row = {
+        "id": tx_id,
+        "accountId": account_id,
+        "postedAt": _iso(posted.astimezone(UTC)) if posted.tzinfo else spec["postedAt"],
+        "amount": _json_number(target),
+        "currency": account.get("currency") or "MXN",
+        "descriptionRaw": description,
+        "merchantNormalized": spec.get("merchantNormalized") or description,
+        "fxRateToBase": 1,
+        "isTransfer": False,
+        "isDuplicate": False,
+        "source": "manual",
+        "flowKindRaw": spec["flowKindRaw"],
+        "movementKindRaw": spec["movementKindRaw"],
+        "treatmentKindRaw": spec["treatmentKindRaw"],
+        "settlementPaidByRaw": "excluded",
+        "householdScopeRaw": household,
+        "lastModifiedAt": _iso(now),
+    }
+    if category_id is not None:
+        row["categoryId"] = category_id
+    if spec.get("note") is not None:
+        row["note"] = spec["note"]
+    return {"status": "pending", "tx_id": tx_id, "row": row, "target_decimal": target}
+
+
 def _validate_repair_shape(repair_spec: Any) -> None:
     if not isinstance(repair_spec, dict):
         raise WritebackError(f"Repair que no es dict: {repair_spec!r}")
     has_op, has_changes = "op" in repair_spec, "changes" in repair_spec
-    allowed = _BASE_REPAIR_KEYS | (_ANCHOR_EXTRA_KEYS if has_op else {"changes"})
+    allowed = _BASE_REPAIR_KEYS | (_ANCHOR_EXTRA_KEYS | _TX_EXTRA_KEYS if has_op else {"changes"})
     unknown = set(repair_spec) - allowed
     if unknown:
         raise WritebackError(f"Claves no permitidas en repair: {sorted(unknown)}. "
@@ -405,6 +537,7 @@ def _plan(ds: dict[str, Any], repairs: list[dict[str, Any]], now: datetime) -> d
     lineage_root = _lineage_source_name(Path(ds["bundle"]))
     changes: list[dict[str, Any]] = []
     anchors: list[dict[str, Any]] = []
+    created_txs: list[dict[str, Any]] = []
     seen_targets: dict[tuple[str, str, str], str] = {}
     seen_repair_ids: set[str] = set()
 
@@ -416,11 +549,14 @@ def _plan(ds: dict[str, Any], repairs: list[dict[str, Any]], now: datetime) -> d
         seen_repair_ids.add(rid)
 
         if "op" in repair_spec:
-            if repair_spec["op"] != "create_anchor":
-                raise WritebackError(f"Repair '{rid}': op desconocida: {repair_spec['op']!r} "
-                                     f"(solo 'create_anchor').")
-            anchors.append(_validate_anchor(repair_spec, ds, lineage_root, now))
-            continue
+            if repair_spec["op"] == "create_anchor":
+                anchors.append(_validate_anchor(repair_spec, ds, lineage_root, now))
+                continue
+            if repair_spec["op"] == "create_tx":
+                created_txs.append(_validate_tx(repair_spec, ds, lineage_root, now))
+                continue
+            raise WritebackError(f"Repair '{rid}': op desconocida: {repair_spec['op']!r} "
+                                 f"(solo 'create_anchor' | 'create_tx').")
 
         for change in repair_spec.get("changes") or []:
             if not isinstance(change, dict) or "model" not in change or "id" not in change or "field" not in change:
@@ -432,12 +568,14 @@ def _plan(ds: dict[str, Any], repairs: list[dict[str, Any]], now: datetime) -> d
             seen_targets[target] = rid
             changes.append(_validate_change(change, ds))
 
-    return {"changes": changes, "anchors": anchors, "lineage_root": lineage_root}
+    return {"changes": changes, "anchors": anchors, "created_txs": created_txs,
+            "lineage_root": lineage_root}
 
 
-def _summary_of(changes: list[dict[str, Any]], anchors: list[dict[str, Any]]) -> dict[str, int]:
+def _summary_of(changes: list[dict[str, Any]], anchors: list[dict[str, Any]],
+                created_txs: list[dict[str, Any]] | None = None) -> dict[str, int]:
     counts = {"applied": 0, "pending": 0, "diverged": 0}
-    for entry in [*changes, *anchors]:
+    for entry in [*changes, *anchors, *(created_txs or [])]:
         counts[entry["status"]] += 1
     return counts
 
@@ -455,14 +593,21 @@ def _trace_entries(repairs: list[dict[str, Any]], plan: dict[str, Any],
     entries: list[dict[str, Any]] = []
     change_iter = iter(plan["changes"])
     anchor_iter = iter(plan["anchors"])
+    tx_iter = iter(plan["created_txs"])
     for repair_spec in repairs:
         entry = {"id": repair_spec["id"], "classification": repair_spec.get("classification"),
                  "changes": []}
         if "op" in repair_spec:
-            anchor = next(anchor_iter)
-            entry["op"] = repair_spec["op"]
-            entry["changes"].append({"op": "create_anchor", "id": anchor["anchor_id"],
-                                     "status": norm(anchor["status"])})
+            if repair_spec["op"] == "create_anchor":
+                anchor = next(anchor_iter)
+                entry["op"] = repair_spec["op"]
+                entry["changes"].append({"op": "create_anchor", "id": anchor["anchor_id"],
+                                         "status": norm(anchor["status"])})
+            else:
+                created = next(tx_iter)
+                entry["op"] = repair_spec["op"]
+                entry["changes"].append({"op": "create_tx", "id": created["tx_id"],
+                                         "status": norm(created["status"])})
         else:
             for _ in repair_spec.get("changes") or []:
                 change = next(change_iter)
@@ -484,6 +629,7 @@ def _apply_plan(out_dir: Path, plan: dict[str, Any], now: datetime) -> list[str]
     """
     pending_changes = [c for c in plan["changes"] if c["status"] == "pending"]
     pending_anchors = [a for a in plan["anchors"] if a["status"] == "pending"]
+    pending_txs = [t for t in plan["created_txs"] if t["status"] == "pending"]
 
     groups: dict[str, dict[str, list[dict[str, Any]]]] = {"Transaction": {}, "AccountBalanceSnapshot": {}}
     for change in pending_changes:
@@ -496,6 +642,10 @@ def _apply_plan(out_dir: Path, plan: dict[str, Any], now: datetime) -> list[str]
         for model in ("AccountBalanceSnapshot", "Transaction"):
             money_checks.append((model, {"row_id": anchor["anchor_id"], "field": "amount",
                                          "target_decimal": anchor["target_decimal"]}))
+    for created in pending_txs:
+        anchor_rows["Transaction"].append(created["row"])
+        money_checks.append(("Transaction", {"row_id": created["tx_id"], "field": "amount",
+                                             "target_decimal": created["target_decimal"]}))
 
     touched: set[str] = set()
     for model in sorted(groups):
@@ -551,7 +701,7 @@ def _write_repair_manifest(out_dir: Path, ds: dict[str, Any], plan: dict[str, An
     entries = _trace_entries(repairs, plan, post_run=True)
     for repair_spec, entry in zip(repairs, entries, strict=True):
         entry["evidence"] = repair_spec.get("evidence")  # opaco, tal cual del contrato
-    plan_summary = _summary_of(plan["changes"], plan["anchors"])
+    plan_summary = _summary_of(plan["changes"], plan["anchors"], plan["created_txs"])
     payload = {
         "tool": "finanzas-skill repair.py",
         "label": label,
@@ -610,7 +760,7 @@ def apply_repairs(
         raise WritebackError(f"Concurrencia optimista: {len(diverged)} cambio(s) divergieron "
                              f"(el bundle ya no tiene el valor `before`). {details}")
 
-    summary = _summary_of(plan["changes"], plan["anchors"])
+    summary = _summary_of(plan["changes"], plan["anchors"], plan["created_txs"])
     if summary["pending"] == 0:
         raise WritebackError(
             "Nada pendiente: todos los repairs ya están aplicados en este bundle "
@@ -642,6 +792,8 @@ def verify_repairs(
     Cada cambio queda 'applied' (actual==after), 'pending' (actual==before) o
     'diverged' (ninguno). Los create_anchor: 'applied' si AMBAS filas del ancla
     existen, 'diverged' si existe solo una, 'pending' si no existe ninguna.
+    Los create_tx: 'applied' si la fila con el uuid determinista existe (con el
+    monto pactado), 'pending' si no existe (monto distinto → WritebackError).
 
     Returns:
       {"repairs": [{"id", "classification", "status", "changes": […]}],
@@ -652,4 +804,4 @@ def verify_repairs(
     repairs = list(repairs or [])
     plan = _plan(ds, repairs, now)
     return {"repairs": _trace_entries(repairs, plan, post_run=False),
-            "summary": _summary_of(plan["changes"], plan["anchors"])}
+            "summary": _summary_of(plan["changes"], plan["anchors"], plan["created_txs"])}

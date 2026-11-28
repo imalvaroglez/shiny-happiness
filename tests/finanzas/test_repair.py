@@ -446,3 +446,89 @@ def test_verify_repairs_detecta_diverged(bundle: Path, tmp_path: Path) -> None:
     with pytest.raises(repair.WritebackError, match="divergieron"):
         repair.apply_repairs(load.load_dataset(mutated), repairs,
                              output_dir=str(tmp_path / "out"), now=REPAIR_NOW)
+
+
+# ------------------------------------------------------------------ create_tx
+
+def tx_rep(rid: str = "R-TX", **over) -> dict:
+    spec = {"id": rid, "classification": "fila de estado nunca capturada",
+            "evidence": ["PDF 28_oct_2026_-_27_nov_2026.pdf pág 2: AJUSTE DE DEBITO CUOTA ANUAL 2,656.50"],
+            "op": "create_tx",
+            "tx": {"accountId": "AMEX-PLATINUM", "postedAt": "2026-11-27T00:00:00Z",
+                   "amount": "-2656.50", "descriptionRaw": "AJUSTE DE DEBITO CUOTA ANUAL",
+                   "categoryId": "BANK-FEES", "flowKindRaw": "charge",
+                   "movementKindRaw": "expense", "treatmentKindRaw": "regular"}}
+    spec["tx"].update(over)
+    return spec
+
+
+def tx_uuid(bundle: Path, rid: str) -> str:
+    root = json.loads((bundle / "repairs.json").read_text(encoding="utf-8"))["sourceBundle"] \
+        if (bundle / "repairs.json").exists() else bundle.name
+    return str(uuid_lib.uuid5(uuid_lib.NAMESPACE_URL, f"finanzas-repair:{root}:{rid}:tx")).upper()
+
+
+def test_create_tx_happy_path(bundle: Path, tmp_path_factory) -> None:
+    out = repair.apply_repairs(
+        load.load_dataset(bundle), [tx_rep()],
+        output_dir=str(tmp_path_factory.mktemp("out")), now=REPAIR_NOW,
+    )
+    row = row_by_id(out, "Transaction", tx_uuid(bundle, "R-TX"))
+    assert row is not None
+    assert Decimal(str(row["amount"])) == Decimal("-2656.50")
+    assert row["flowKindRaw"] == "charge" and row["movementKindRaw"] == "expense"
+    assert row["treatmentKindRaw"] == "regular" and row["source"] == "manual"
+    assert row["isDuplicate"] is False and row["householdScopeRaw"] == "excluded"
+    assert row["categoryId"] == "BANK-FEES"
+    validate_bundle_like_app(out)  # hashes/counts del manifest como isValidBundle
+
+
+def test_create_tx_credito_cardcredit_adjustment(bundle: Path, tmp_path_factory) -> None:
+    out = repair.apply_repairs(
+        load.load_dataset(bundle),
+        [tx_rep(rid="R-CR", amount="657.33", descriptionRaw="AJUSTE DE CREDITO CUOTA ANUAL",
+                flowKindRaw="cardCredit", movementKindRaw="adjustment")],
+        output_dir=str(tmp_path_factory.mktemp("out")), now=REPAIR_NOW,
+    )
+    row = row_by_id(out, "Transaction", tx_uuid(bundle, "R-CR"))
+    assert Decimal(str(row["amount"])) == Decimal("657.33")
+    assert row["flowKindRaw"] == "cardCredit" and row["movementKindRaw"] == "adjustment"
+    assert row["merchantNormalized"] == "AJUSTE DE CREDITO CUOTA ANUAL"
+
+
+def test_create_tx_idempotente_segunda_vez_nada_pendiente(bundle: Path, tmp_path_factory) -> None:
+    out = repair.apply_repairs(
+        load.load_dataset(bundle), [tx_rep()],
+        output_dir=str(tmp_path_factory.mktemp("out")), now=REPAIR_NOW,
+    )
+    estado = repair.verify_repairs(out, [tx_rep()])
+    assert estado["summary"] == {"applied": 1, "pending": 0, "diverged": 0}
+    with pytest.raises(repair.WritebackError, match="Nada pendiente"):
+        repair.apply_repairs(load.load_dataset(out), [tx_rep()],
+                             output_dir=str(tmp_path_factory.mktemp("out2")), now=REPAIR_NOW)
+
+
+def test_create_tx_uuid_existente_con_otro_monto_aborta(bundle: Path, tmp_path_factory) -> None:
+    dominante = tx_uuid(bundle, "R-TX")
+    _write_models(bundle, {"Transaction": [{
+        "id": dominante, "accountId": "AMEX-PLATINUM", "amount": -1.0,
+        "postedAt": "2026-11-01T00:00:00Z", "descriptionRaw": "conflicto",
+    }]})
+    _finalize_manifest(bundle)
+    with pytest.raises(repair.WritebackError, match="divergió"):
+        repair.apply_repairs(load.load_dataset(bundle), [tx_rep()],
+                             output_dir=str(tmp_path_factory.mktemp("out")), now=REPAIR_NOW)
+
+
+def test_create_tx_sin_raws_obligatorios_rechazado(bundle: Path, tmp_path_factory) -> None:
+    spec = tx_rep()
+    del spec["tx"]["movementKindRaw"]
+    with pytest.raises(repair.WritebackError, match="obligatorias"):
+        repair.apply_repairs(load.load_dataset(bundle), [spec],
+                             output_dir=str(tmp_path_factory.mktemp("out")), now=REPAIR_NOW)
+
+
+def test_create_tx_categoria_inexistente_rechazada(bundle: Path, tmp_path_factory) -> None:
+    with pytest.raises(repair.WritebackError, match="categoryId"):
+        repair.apply_repairs(load.load_dataset(bundle), [tx_rep(categoryId="NO-EXISTE")],
+                             output_dir=str(tmp_path_factory.mktemp("out")), now=REPAIR_NOW)
