@@ -20,9 +20,11 @@ from typing import Any, Dict, List, Optional
 # v7 adds settlement overrides; v8 promotion configuration; v9 spend
 # requirements; v10 replaces promotion overrides with the manual-attribution
 # PromotionLedger (AD-025) and stops exporting PromotionOverrides; v11 adds
-# CategoryCustomization (renames with seed origin + badge tints). All
-# sidecars are exposed to callers without changing transaction analysis.
-SUPPORTED_SCHEMA = {4, 5, 6, 7, 8, 9, 10, 11}
+# CategoryCustomization (renames with seed origin + badge tints); v13 adds
+# PropertyLedger (housing-project sidecar); v15 adds TransactionLink (refund
+# links). All sidecars are exposed to callers without changing transaction
+# analysis.
+SUPPORTED_SCHEMA = {4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 
 # Mismas ubicaciones que StoreFileResetService / BackupScheduler.
 DEFAULT_BACKUP_DIRS = [
@@ -146,6 +148,8 @@ def load_dataset(bundle: Optional[Path] = None) -> Dict[str, Any]:
     models["SpendRequirement"] = _load_model(bundle, "SpendRequirement")
     models["PromotionLedger"] = _load_model(bundle, "PromotionLedger")
     models["CategoryCustomization"] = _load_model(bundle, "CategoryCustomization")
+    models["PropertyLedger"] = _load_model(bundle, "PropertyLedger")
+    models["TransactionLink"] = _load_model(bundle, "TransactionLink")
 
     accounts = {a["id"]: a for a in models["Account"]}
     customizations = (
@@ -180,6 +184,11 @@ def load_dataset(bundle: Optional[Path] = None) -> Dict[str, Any]:
             models["CategoryCustomization"][0].get("entries", [])
             if models["CategoryCustomization"] else []
         ),
+        # Ledger del proyecto de vivienda (manifest >= 13): un único dict con
+        # contributions/targets del proyecto inmobiliario, si el usuario lo activó.
+        "property_ledger": models["PropertyLedger"][0] if models["PropertyLedger"] else None,
+        # Vínculos reembolso↔compra (manifest >= 15, PR refund-links).
+        "transaction_links": models["TransactionLink"],
     }
 
 
