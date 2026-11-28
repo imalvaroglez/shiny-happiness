@@ -119,8 +119,8 @@ def test_load_dataset_exposes_synthetic_due_date_sidecar(tmp_path: Path) -> None
 
 
 def test_load_dataset_rejects_newer_schema_clearly(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="más reciente.*\\[4, 5, 6, 7, 8, 9, 10, 11\\]"):
-        load.load_dataset(make_backup(tmp_path, 12))
+    with pytest.raises(ValueError, match="más reciente.*\\[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15\\]"):
+        load.load_dataset(make_backup(tmp_path, 16))
 
 
 def test_load_dataset_exposes_promotion_overrides_for_schema_eight(tmp_path: Path) -> None:
@@ -148,9 +148,9 @@ def test_writeback_preserves_schema_seven_and_due_date_sidecar(tmp_path: Path) -
 
 def test_writeback_rejects_unsupported_schema(tmp_path: Path) -> None:
     dataset = load.load_dataset(make_backup(tmp_path, 7))
-    dataset["manifest"]["schemaVersion"] = 8
+    dataset["manifest"]["schemaVersion"] = 16
 
-    with pytest.raises(writeback.WritebackError, match="schemaVersion=8"):
+    with pytest.raises(writeback.WritebackError, match="schemaVersion=16"):
         writeback.apply_recategorizations(dataset, [{"id": "transaction-1", "categoryId": None}])
 
 

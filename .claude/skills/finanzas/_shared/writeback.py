@@ -12,7 +12,7 @@ REGLAS VERIFICADAS contra BackupArchive (ver plan + exploración):
     al restaurar → dejarlos explícitos no-nil para que respeten la intención.
   - CategoryRule con id NUEVO se inserta sin colisión (BackupArchive.swift:349-360);
     por eso apply_writeback también puede appendear reglas nuevas.
-  - schemaVersion: dejarlo como está (4-7 aceptados). No inventar uno nuevo.
+  - schemaVersion: dejarlo como está (4-15 aceptados, igual que load). No inventar uno nuevo.
 
 ALCANCE: reclasificar transacciones (categoryId / flowKindRaw / treatmentKindRaw /
 movementKindRaw) y crear CategoryRule nuevas (con aprobación explícita del usuario).
@@ -38,7 +38,10 @@ from typing import Any
 
 from load import SUPPORTED_SCHEMA
 
-WRITEBACK_SCHEMA = {4, 5, 6, 7}
+# Mismo rango que load.SUPPORTED_SCHEMA: el write-back solo toca campos que
+# existen en TODOS los schemas 4-15 (categoryId/*Raw), así que hereda el rango
+# completo del loader en vez de duplicarlo aquí.
+WRITEBACK_SCHEMA = SUPPORTED_SCHEMA
 
 ALLOWED_FIELDS = {"categoryId", "flowKindRaw", "treatmentKindRaw", "movementKindRaw"}
 VALID_FLOW = {"income", "expense", "transfer", "charge", "cardCredit", "payment"}

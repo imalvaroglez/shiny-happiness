@@ -92,10 +92,9 @@ def tx(tx_id: str, amount: str, posted_at: str, description: str, category_id: s
     return row
 
 
-@pytest.fixture
-def bundle(tmp_path: Path) -> Path:
-    """Bundle sintético con manifest estilo app (hashes/counts válidos) + reglas existentes."""
-    models = {
+def base_models() -> dict[str, list[dict[str, Any]]]:
+    """Modelos base del bundle sintético (schema 7 histórico, sin sidecars)."""
+    return {
         "Account": [{"id": AMEX, "type": "creditCard", "nickname": "The Platinum Credit Card",
                      "institution": "American Express Mexico", "currency": "MXN",
                      "includeInCashFlow": True, "includeInRegularIncome": True, "lastModifiedAt": NOW_ISO}],
@@ -119,7 +118,35 @@ def bundle(tmp_path: Path) -> Path:
         "StockPosition": [], "HouseholdPartnerIncomeEstimate": [], "SettlementDueDateOverride": [],
         "AccountBalanceSnapshot": [],
     }
+
+
+@pytest.fixture
+def bundle(tmp_path: Path) -> Path:
+    """Bundle sintético con manifest estilo app (hashes/counts válidos) + reglas existentes."""
     b = tmp_path / "synthetic.ftbackup"
-    _write_models(b, models)
+    _write_models(b, base_models())
     _finalize_manifest(b)
+    return b
+
+
+# Sidecars que isValidBundle exige a partir de cada schemaVersion
+# (BackupArchive.requiredModelNames): 9→SpendRequirement, 10→PromotionLedger,
+# 11→CategoryCustomization, 13→PropertyLedger, 15→TransactionLink. Shapes vacíos
+# con el mismo campo schemaVersion que escribe la app.
+V15_SIDECARS = {
+    "SpendRequirement": [{"schemaVersion": 1, "updatedAt": NOW_ISO, "requirements": []}],
+    "PromotionLedger": [{"schemaVersion": 1, "updatedAt": NOW_ISO, "promotions": [], "attributions": []}],
+    "CategoryCustomization": [{"schemaVersion": 1, "updatedAt": NOW_ISO, "entries": []}],
+    "PropertyLedger": [],
+    "TransactionLink": [],
+}
+
+
+@pytest.fixture
+def bundle_v15(tmp_path: Path) -> Path:
+    """Bundle sintético schema 15 (app 0.19) — mismo contenido que `bundle` más
+    los sidecars que isValidBundle exige a partir de cada schema."""
+    b = tmp_path / "synthetic-v15.ftbackup"
+    _write_models(b, base_models() | V15_SIDECARS)
+    _finalize_manifest(b, schema=15)
     return b
